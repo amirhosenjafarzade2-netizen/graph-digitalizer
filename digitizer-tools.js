@@ -14,6 +14,8 @@
  *  - Grid filter + snap-to-pixel only act in Highlight mode (controls live in the Highlight panel).
  *  - GRID SUPPRESS (new): the old picture-blurring Grid Filter is replaced by a
  *    spline-guided snap. Needs Snap to Pixel; see "GRID SUPPRESS" section below.
+ *  - DASHED / DOTTED LINE (new): tickable option in the Highlight panel that traces
+ *    broken lines through their gaps (same section).
  *  - Mode buttons are real toggles: click an active mode again to switch it off.
  *  - Pan also works with the middle mouse button at any time.
  *  - Mouse-up is tracked on the window, so releasing outside the canvas
@@ -254,9 +256,21 @@ function interpolatePoints(points, n) {
  *      neighbours. A grid line that merely crosses the curve is further
  *      from the spline / breaks continuity, so it loses. Points with no
  *      acceptable candidate stay on the smoothed spline.
+ *
+ * DASHED / DOTTED option (separate checkbox, also uses this engine):
+ *   - the path is traced at high internal density so short dashes and dots
+ *     are not skipped between the n output points;
+ *   - gaps between dashes are allowed (no continuity penalty through a gap);
+ *   - short isolated matches that disagree with the neighbouring dashes
+ *     (e.g. a grid line crossing a gap) are discarded;
+ *   - gaps are bridged by interpolating the line's offset from the spline
+ *     between the neighbouring dashes, and the result is resampled to n points.
  **********************/
 let gridSuppressOn = false;
 try { gridSuppressOn = localStorage.getItem('gdGridSuppress') === '1'; } catch (_) {}
+// Dashed / dotted line option (highlight panel): bridges the gaps of broken lines.
+let dashedLineOn = false;
+try { dashedLineOn = localStorage.getItem('gdDashedLine') === '1'; } catch (_) {}
 
 function _pathLength(pts) {
   let L = 0;
@@ -327,14 +341,16 @@ function buildSmoothedSpline(path) {
  * Run the full spline + grid-suppress trace.
  * Returns { points, locked, total } (locked = points that found a real pixel match).
  */
-function splineGridSuppressTrace(path, n) {
+function splineGridSuppressTrace(path, n, dashed = false) {
   showSpinner(true);
   try {
     const pd = getPixelData();
     const iw = pd.width, ih = pd.height, d = pd.data;
     const band = screenToImgPx(BAND_SCREEN, 4, 60);
     const spline = buildSmoothedSpline(path);
-    const spaced = _resampleByArc(spline, n);
+    // Dashed mode traces densely (~2 px) so no dash / dot falls between sample points.
+    const nWork  = dashed ? Math.min(1500, Math.max(n, Math.round(_pathLength(spline) / 2))) : n;
+    const spaced = _resampleByArc(spline, nWork);
 
     // Normals from neighbouring points
     const nrm = spaced.map((p, i) => {
@@ -379,14 +395,14 @@ function splineGridSuppressTrace(path, n) {
     }
 
     // ---- candidates per point ----
-    const STEP = 0.5, FALLBACK_COST = 0.9, MAX_CAND = 6;
+    const STEP = 0.5, FALLBACK_COST = dashed ? 0.45 : 0.9, MAX_CAND = 6;
     const cands = spaced.map((p, k) => {
       const list = [];
       let run = null;
       const close = () => {
         if (run && run.sw > 0) {
           const off = run.swS / run.sw;
-          list.push({ off, cost: Math.pow(off / band, 2) + 0.35 * (1 - run.sw / run.cnt), fb: false });
+          list.push({ off, cost: Math.pow(off / band, 2) + 0.35 * (1 - run.sw / run.cnt), fb: false, s0: run.s0, s1: run.s1 });
         }
         run = null;
       };
@@ -394,8 +410,8 @@ function splineGridSuppressTrace(path, n) {
       for (let s = -band; s <= band + 1e-6; s += STEP) {
         const w = weightAt(pixelAt(p.x + nrm[k].nx * s, p.y + nrm[k].ny * s));
         if (w > 0) {
-          if (!run) run = { sw: 0, swS: 0, cnt: 0 };
-          run.sw += w; run.swS += w * s; run.cnt++; gap = 0;
+          if (!run) run = { sw: 0, swS: 0, cnt: 0, s0: s, s1: s };
+          run.sw += w; run.swS += w * s; run.cnt++; run.s1 = s; gap = 0;
         } else if (run && ++gap > 1) { close(); gap = 0; }
       }
       close();
@@ -413,7 +429,11 @@ function splineGridSuppressTrace(path, n) {
       cands[i].forEach(c => {
         let best = Infinity, arg = 0;
         cands[i - 1].forEach((pc, j) => {
-          const v = acc[i - 1][j] + C * Math.pow((c.off - pc.off) / band, 2);
+          // Dashed mode: a gap (fallback) is free to start / end anywhere.
+          const jump = (dashed && (c.fb || pc.fb))
+            ? ((c.fb && pc.fb) ? 0 : 0.1)
+            : C * Math.pow((c.off - pc.off) / band, 2);
+          const v = acc[i - 1][j] + jump;
           if (v < best) { best = v; arg = j; }
         });
         row.push(best + c.cost); bk.push(arg);
@@ -425,16 +445,78 @@ function splineGridSuppressTrace(path, n) {
     const pick = new Array(cands.length);
     for (let i = cands.length - 1; i >= 0; i--) { pick[i] = cands[i][idx]; idx = back[i][idx] ?? 0; }
 
+    const m = spaced.length;
+    const off  = pick.map(c => c.off);
+    const lock = pick.map(c => !c.fb);
+
+    if (dashed) {
+      // 0) a run much wider than the line itself = the line merged with a crossing / parallel grid
+      //    line. Re-centre such a point on a line-wide slice of the run, as close as possible to
+      //    the offset of the normal-width points around it.
+      {
+        const widths = pick.filter(c => !c.fb).map(c => c.s1 - c.s0 + STEP).sort((a, b) => a - b);
+        if (widths.length) {
+          const tW = widths[Math.floor(widths.length / 2)];
+          const wide = i => !pick[i].fb && (pick[i].s1 - pick[i].s0 + STEP) > 1.35 * tW;
+          const Wp = Math.max(5, Math.round(screenToImgPx(30, 10, 200) / (_pathLength(spaced) / Math.max(1, m - 1) || 1)));
+          const fixed = off.slice();
+          for (let i = 0; i < m; i++) {
+            if (!lock[i] || !wide(i)) continue;
+            const vals = [];
+            for (let j = Math.max(0, i - Wp); j <= Math.min(m - 1, i + Wp); j++) if (lock[j] && !wide(j)) vals.push(off[j]);
+            if (!vals.length) continue;
+            vals.sort((x, y) => x - y);
+            const ref = vals[Math.floor(vals.length / 2)];
+            const lo = pick[i].s0 + tW / 2, hi = pick[i].s1 - tW / 2;
+            fixed[i] = hi >= lo ? Math.min(hi, Math.max(lo, ref)) : off[i];
+          }
+          for (let i = 0; i < m; i++) off[i] = fixed[i];
+        }
+      }
+      // 1) robust consistency check: a locked point must agree with the MEDIAN offset of the
+      //    locked points around it (several dashes). Crossing / parallel grid lines are a
+      //    minority in that window, so they are dropped and later bridged.
+      const thr     = Math.max(2.5, 0.2 * band);
+      const stepLen = _pathLength(spaced) / Math.max(1, m - 1) || 1;
+      const W       = Math.max(5, Math.round(screenToImgPx(40, 15, 300) / stepLen));
+      for (let it = 0; it < 4; it++) {
+        const drop = [];
+        for (let i = 0; i < m; i++) {
+          if (!lock[i]) continue;
+          const vals = [];
+          for (let j = Math.max(0, i - W); j <= Math.min(m - 1, i + W); j++) if (lock[j] && j !== i) vals.push(off[j]);
+          if (vals.length < 3) continue;
+          vals.sort((x, y) => x - y);
+          const med = vals.length % 2 ? vals[(vals.length - 1) / 2] : (vals[vals.length / 2 - 1] + vals[vals.length / 2]) / 2;
+          if (Math.abs(off[i] - med) > thr) drop.push(i);
+        }
+        if (!drop.length) break;
+        drop.forEach(i => { lock[i] = false; });
+      }
+      // 2) bridge gaps: interpolate the offset between the neighbouring locked points
+      const prev = new Array(m).fill(-1), next = new Array(m).fill(-1);
+      for (let i = 0, last = -1; i < m; i++) { if (lock[i]) last = i; prev[i] = last; }
+      for (let i = m - 1, nx = -1; i >= 0; i--) { if (lock[i]) nx = i; next[i] = nx; }
+      for (let i = 0; i < m; i++) {
+        if (lock[i]) continue;
+        const a = prev[i], b = next[i];
+        if (a >= 0 && b >= 0) off[i] = off[a] + (off[b] - off[a]) * (i - a) / (b - a);
+        else if (a >= 0)      off[i] = off[a];
+        else if (b >= 0)      off[i] = off[b];
+        else                  off[i] = 0;
+      }
+    }
+
     let locked = 0;
-    const points = spaced.map((p, i) => {
-      const c = pick[i];
-      if (!c.fb) locked++;
+    let points = spaced.map((p, i) => {
+      if (lock[i]) locked++;
       return {
-        x: Math.min(iw - 0.01, Math.max(0, p.x + nrm[i].nx * c.off)),
-        y: Math.min(ih - 0.01, Math.max(0, p.y + nrm[i].ny * c.off))
+        x: Math.min(iw - 0.01, Math.max(0, p.x + nrm[i].nx * off[i])),
+        y: Math.min(ih - 0.01, Math.max(0, p.y + nrm[i].ny * off[i]))
       };
     });
-    return { points, locked, total: points.length };
+    if (dashed) points = _resampleByArc(points, n);      // back to the n points the user asked for
+    return { points, locked, total: m, dashed };
   } finally {
     showSpinner(false);
   }
@@ -446,6 +528,8 @@ function syncGridSuppressUI() {
   const box = document.getElementById('grid-suppress-toggle');
   if (!row || !box) return;
   box.checked = gridSuppressOn;
+  const dbox = document.getElementById('dashed-line-toggle');
+  if (dbox) dbox.checked = dashedLineOn;
   row.style.setProperty('display', snapToLine ? 'flex' : 'none', 'important');
 }
 
@@ -470,6 +554,22 @@ function syncGridSuppressUI() {
     document.getElementById('grid-suppress-toggle').addEventListener('change', e => {
       gridSuppressOn = e.target.checked;
       try { localStorage.setItem('gdGridSuppress', gridSuppressOn ? '1' : '0'); } catch (_) {}
+    });
+  }
+
+  // Dashed / dotted line option: its own checkbox in the Highlight panel (always visible).
+  const snapRow = snapToggle.closest('p');
+  if (snapRow && !document.getElementById('dashed-line-row')) {
+    const drow = document.createElement('p');
+    drow.id = 'dashed-line-row';
+    drow.className = 'checkbox-container';
+    drow.innerHTML =
+      '<input type="checkbox" id="dashed-line-toggle" title="For dashed / dotted curves: traces the line through its gaps. The path is smoothed into a spline, matching pixels (see Snap to: dark or chosen colour) are locked on, stray matches such as crossing grid lines are ignored, and gaps are bridged between neighbouring dashes.">' +
+      '<label for="dashed-line-toggle">➖ Dashed / dotted line (bridge gaps)</label>';
+    snapRow.parentNode.insertBefore(drow, snapRow);
+    document.getElementById('dashed-line-toggle').addEventListener('change', e => {
+      dashedLineOn = e.target.checked;
+      try { localStorage.setItem('gdDashedLine', dashedLineOn ? '1' : '0'); } catch (_) {}
     });
   }
 
@@ -682,11 +782,13 @@ window.addEventListener('mouseup', e => {
     lines.push(newLine);
     currentLineIndex = lines.length - 1;
 
-    const useSuppress = snapToLine && gridSuppressOn && rawImageData;
+    const useSuppress = rawImageData && (dashedLineOn || (snapToLine && gridSuppressOn));
 
     if (useSuppress) {
-      const res = splineGridSuppressTrace(highlightPath, n);
-      statusBar.textContent = `Grid suppress: ${res.locked}/${res.total} points locked to the line, ${res.total - res.locked} left on the smoothed spline`;
+      const res = splineGridSuppressTrace(highlightPath, n, dashedLineOn);
+      statusBar.textContent = res.dashed
+        ? `Dashed trace: ${Math.round(100 * res.locked / res.total)}% of the path matched line pixels, gaps bridged along the curve`
+        : `Grid suppress: ${res.locked}/${res.total} points locked to the line, ${res.total - res.locked} left on the smoothed spline`;
       res.points.forEach(p => {
         const dc = canvasToDataCoords(p.x, p.y);
         if (dc) newLine.points.push({ x: p.x, y: p.y, dataX: dc.dataX, dataY: dc.dataY, order: ++newLine.orderCounter });
@@ -826,6 +928,7 @@ function performFullReset() {
   brightnessVal    = 100; contrastVal = 100;
   snapToLine       = false; gridFilterOn = false;
   gridSuppressOn   = false; try { localStorage.removeItem('gdGridSuppress'); } catch (_) {}
+  dashedLineOn     = false; try { localStorage.removeItem('gdDashedLine'); } catch (_) {}
   snapColorMode    = 'dark'; snapColor = '#ff0000'; snapTolerance = 60; pickingSnapColor = false; pickingDetectorColor = false; hideColorTip();
   isPanning        = false; isPanDragging = false;
   zoom = 1; panX = 0; panY = 0;
