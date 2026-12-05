@@ -12,6 +12,8 @@
  *  - Snap / auto-trace search radius is defined in SCREEN pixels, so it stays
  *    sensible at any zoom level.
  *  - Grid filter + snap-to-pixel only act in Highlight mode (controls live in the Highlight panel).
+ *  - GRID SUPPRESS (new): the old picture-blurring Grid Filter is replaced by a
+ *    spline-guided snap. Needs Snap to Pixel; see "GRID SUPPRESS" section below.
  *  - Mode buttons are real toggles: click an active mode again to switch it off.
  *  - Pan also works with the middle mouse button at any time.
  *  - Mouse-up is tracked on the window, so releasing outside the canvas
@@ -237,6 +239,264 @@ function interpolatePoints(points, n) {
 }
 
 /**********************
+ * GRID SUPPRESS  (spline-guided snap)
+ *
+ * Replaces the old "Grid Filter" (which blurred / lightened the picture).
+ * The picture is no longer touched. Instead, when Snap to Pixel is ON and
+ * Grid Suppress is ticked, finishing a highlight does this:
+ *   1. The hand-drawn path is turned into a smoothed Catmull-Rom spline.
+ *   2. The spline is sampled into n points.
+ *   3. At every point, pixels matching the snap target (dark pixels or the
+ *      chosen colour) are searched across the curve (perpendicular band).
+ *      Each cluster of matching pixels is a candidate.
+ *   4. A small dynamic-programming pass picks one candidate per point,
+ *      preferring candidates CLOSE TO THE SPLINE and CONSISTENT with their
+ *      neighbours. A grid line that merely crosses the curve is further
+ *      from the spline / breaks continuity, so it loses. Points with no
+ *      acceptable candidate stay on the smoothed spline.
+ **********************/
+let gridSuppressOn = false;
+try { gridSuppressOn = localStorage.getItem('gdGridSuppress') === '1'; } catch (_) {}
+
+function _pathLength(pts) {
+  let L = 0;
+  for (let i = 1; i < pts.length; i++) L += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+  return L;
+}
+
+/** Evenly resample a polyline by arc length into exactly `n` points (both ends kept). */
+function _resampleByArc(pts, n) {
+  if (pts.length < 2 || n < 2) return pts.slice();
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+  const total = cum[cum.length - 1];
+  if (total === 0) return [pts[0], pts[pts.length - 1]];
+  const out = [];
+  let j = 1;
+  for (let k = 0; k < n; k++) {
+    const target = total * k / (n - 1);
+    while (j < pts.length - 1 && cum[j] < target) j++;
+    const seg = cum[j] - cum[j - 1] || 1;
+    const t = Math.min(1, Math.max(0, (target - cum[j - 1]) / seg));
+    out.push({ x: pts[j - 1].x + t * (pts[j].x - pts[j - 1].x), y: pts[j - 1].y + t * (pts[j].y - pts[j - 1].y) });
+  }
+  return out;
+}
+
+/** Hand-drawn path -> smoothed dense spline polyline. */
+function buildSmoothedSpline(path) {
+  const pts = [path[0]];
+  for (let i = 1; i < path.length; i++) {
+    const q = pts[pts.length - 1];
+    if (Math.hypot(path[i].x - q.x, path[i].y - q.y) > 0.25) pts.push(path[i]);
+  }
+  if (pts.length < 3) return pts;
+
+  // Knot spacing ~14 screen px: removes hand jitter but keeps real curvature.
+  const spacing = screenToImgPx(14, 4, 80);
+  const K = Math.max(4, Math.min(300, Math.round(_pathLength(pts) / spacing) + 1));
+  let k = _resampleByArc(pts, K);
+
+  // Light smoothing of the knots (ends stay fixed)
+  for (let pass = 0; pass < 3; pass++) {
+    const nk = k.map(p => ({ x: p.x, y: p.y }));
+    for (let i = 1; i < k.length - 1; i++) {
+      nk[i].x = (k[i - 1].x + 2 * k[i].x + k[i + 1].x) / 4;
+      nk[i].y = (k[i - 1].y + 2 * k[i].y + k[i + 1].y) / 4;
+    }
+    k = nk;
+  }
+
+  // Catmull-Rom through the knots
+  const dense = [], STEPS = 8;
+  for (let i = 0; i < k.length - 1; i++) {
+    const p0 = k[Math.max(0, i - 1)], p1 = k[i], p2 = k[i + 1], p3 = k[Math.min(k.length - 1, i + 2)];
+    for (let s = 0; s < STEPS; s++) {
+      const t = s / STEPS, t2 = t * t, t3 = t2 * t;
+      dense.push({
+        x: 0.5 * (2 * p1.x + (-p0.x + p2.x) * t + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+        y: 0.5 * (2 * p1.y + (-p0.y + p2.y) * t + (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 + (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3)
+      });
+    }
+  }
+  dense.push(k[k.length - 1]);
+  return dense;
+}
+
+/**
+ * Run the full spline + grid-suppress trace.
+ * Returns { points, locked, total } (locked = points that found a real pixel match).
+ */
+function splineGridSuppressTrace(path, n) {
+  showSpinner(true);
+  try {
+    const pd = getPixelData();
+    const iw = pd.width, ih = pd.height, d = pd.data;
+    const band = screenToImgPx(BAND_SCREEN, 4, 60);
+    const spline = buildSmoothedSpline(path);
+    const spaced = _resampleByArc(spline, n);
+
+    // Normals from neighbouring points
+    const nrm = spaced.map((p, i) => {
+      const a = spaced[Math.max(0, i - 1)], b = spaced[Math.min(spaced.length - 1, i + 1)];
+      const tx = b.x - a.x, ty = b.y - a.y, len = Math.hypot(tx, ty) || 1;
+      return { nx: -ty / len, ny: tx / len };
+    });
+
+    const pixelAt = (x, y) => {
+      const px = Math.floor(x), py = Math.floor(y);
+      if (px < 0 || py < 0 || px >= iw || py >= ih) return -1;
+      return (py * iw + px) * 4;
+    };
+
+    // ---- match function: returns weight 0..1 (0 = not the target) ----
+    let weightAt;
+    if (snapColorMode === 'custom') {
+      const t = hexToRgb(snapColor), tol = Math.max(1, snapTolerance);
+      weightAt = i => {
+        if (i < 0 || d[i + 3] < 10) return 0;
+        const dr = d[i] - t.r, dg = d[i + 1] - t.g, db = d[i + 2] - t.b;
+        const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+        return dist > tol ? 0 : 0.4 + 0.6 * (1 - dist / tol);
+      };
+    } else {
+      // Dark target: reference = darkest 3 % of the pixels seen around the spline
+      const lumas = [];
+      spaced.forEach((p, k) => {
+        for (let s = -band; s <= band; s += 1) {
+          const i = pixelAt(p.x + nrm[k].nx * s, p.y + nrm[k].ny * s);
+          if (i >= 0 && d[i + 3] >= 10) lumas.push(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+        }
+      });
+      lumas.sort((a, b) => a - b);
+      const base = lumas.length ? lumas[Math.floor(lumas.length * 0.03)] : 255;
+      const thr  = Math.min(base + 35, 235);
+      weightAt = i => {
+        if (i < 0 || d[i + 3] < 10 || base >= 230) return 0;
+        const l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+        return l > thr ? 0 : 0.4 + 0.6 * (1 - (l - base) / (thr - base + 1e-6));
+      };
+    }
+
+    // ---- candidates per point ----
+    const STEP = 0.5, FALLBACK_COST = 0.9, MAX_CAND = 6;
+    const cands = spaced.map((p, k) => {
+      const list = [];
+      let run = null;
+      const close = () => {
+        if (run && run.sw > 0) {
+          const off = run.swS / run.sw;
+          list.push({ off, cost: Math.pow(off / band, 2) + 0.35 * (1 - run.sw / run.cnt), fb: false });
+        }
+        run = null;
+      };
+      let gap = 0;
+      for (let s = -band; s <= band + 1e-6; s += STEP) {
+        const w = weightAt(pixelAt(p.x + nrm[k].nx * s, p.y + nrm[k].ny * s));
+        if (w > 0) {
+          if (!run) run = { sw: 0, swS: 0, cnt: 0 };
+          run.sw += w; run.swS += w * s; run.cnt++; gap = 0;
+        } else if (run && ++gap > 1) { close(); gap = 0; }
+      }
+      close();
+      list.sort((a, b) => a.cost - b.cost);
+      const top = list.slice(0, MAX_CAND);
+      top.push({ off: 0, cost: FALLBACK_COST, fb: true });
+      return top;
+    });
+
+    // ---- dynamic programming: close to spline + continuous ----
+    const C = 2.5;
+    const acc = [cands[0].map(c => c.cost)], back = [[]];
+    for (let i = 1; i < cands.length; i++) {
+      const row = [], bk = [];
+      cands[i].forEach(c => {
+        let best = Infinity, arg = 0;
+        cands[i - 1].forEach((pc, j) => {
+          const v = acc[i - 1][j] + C * Math.pow((c.off - pc.off) / band, 2);
+          if (v < best) { best = v; arg = j; }
+        });
+        row.push(best + c.cost); bk.push(arg);
+      });
+      acc.push(row); back.push(bk);
+    }
+    let idx = 0, bestEnd = Infinity;
+    acc[acc.length - 1].forEach((v, j) => { if (v < bestEnd) { bestEnd = v; idx = j; } });
+    const pick = new Array(cands.length);
+    for (let i = cands.length - 1; i >= 0; i--) { pick[i] = cands[i][idx]; idx = back[i][idx] ?? 0; }
+
+    let locked = 0;
+    const points = spaced.map((p, i) => {
+      const c = pick[i];
+      if (!c.fb) locked++;
+      return {
+        x: Math.min(iw - 0.01, Math.max(0, p.x + nrm[i].nx * c.off)),
+        y: Math.min(ih - 0.01, Math.max(0, p.y + nrm[i].ny * c.off))
+      };
+    });
+    return { points, locked, total: points.length };
+  } finally {
+    showSpinner(false);
+  }
+}
+
+/** UI: a "Grid Suppress" checkbox that appears under Snap to Pixel once the magnet is on. */
+function syncGridSuppressUI() {
+  const row = document.getElementById('grid-suppress-row');
+  const box = document.getElementById('grid-suppress-toggle');
+  if (!row || !box) return;
+  box.checked = gridSuppressOn;
+  row.style.setProperty('display', snapToLine ? 'flex' : 'none', 'important');
+}
+
+(function initGridSuppressUI() {
+  // The old picture-filtering Grid Filter is retired: hide its row and keep it off.
+  const oldRow = gridFilterToggle && gridFilterToggle.closest('p');
+  if (oldRow) oldRow.style.setProperty('display', 'none', 'important');
+  const killOldFilter = () => {
+    if (gridFilterOn) { gridFilterOn = false; gridFilterToggle.checked = false; }
+  };
+  killOldFilter();
+
+  const host = document.getElementById('snap-options');
+  if (host && !document.getElementById('grid-suppress-row')) {
+    const row = document.createElement('p');
+    row.id = 'grid-suppress-row';
+    row.className = 'checkbox-container';
+    row.innerHTML =
+      '<input type="checkbox" id="grid-suppress-toggle" title="Needs Snap to Pixel. After you finish a highlight, the path becomes a smoothed spline and the points lock onto the matching pixels closest to that spline, so crossing grid lines are ignored (the picture is not altered).">' +
+      '<label for="grid-suppress-toggle">🧹 Grid Suppress (spline-guided)</label>';
+    host.insertBefore(row, host.firstChild);
+    document.getElementById('grid-suppress-toggle').addEventListener('change', e => {
+      gridSuppressOn = e.target.checked;
+      try { localStorage.setItem('gdGridSuppress', gridSuppressOn ? '1' : '0'); } catch (_) {}
+    });
+  }
+
+  // Keep the checkbox in step with the magnet (several core paths flip snapToLine).
+  snapToggle.addEventListener('change', syncGridSuppressUI);
+  if (typeof syncSnapUI === 'function') {
+    const _sync = syncSnapUI;
+    syncSnapUI = function () { _sync.apply(this, arguments); syncGridSuppressUI(); };
+  }
+  if (typeof enableSnap === 'function') {
+    const _en = enableSnap;
+    enableSnap = function () { _en.apply(this, arguments); syncGridSuppressUI(); };
+  }
+  if (typeof updateButtonStates === 'function') {
+    const _ub = updateButtonStates;
+    updateButtonStates = function () { killOldFilter(); _ub.apply(this, arguments); };
+  }
+  // loadSession() (core) may restore an old gridFilterOn=true; switch it off again afterwards.
+  document.addEventListener('DOMContentLoaded', () => {
+    killOldFilter();
+    if (rawImageData && _gridActiveApplied) scheduleEnhance();
+    syncGridSuppressUI();
+  });
+  syncGridSuppressUI();
+})();
+
+/**********************
  * CANVAS MOUSE EVENTS
  **********************/
 function applyOrthogonal(x, y) {
@@ -422,7 +682,16 @@ window.addEventListener('mouseup', e => {
     lines.push(newLine);
     currentLineIndex = lines.length - 1;
 
-    if (useAutoTrace && rawImageData) {
+    const useSuppress = snapToLine && gridSuppressOn && rawImageData;
+
+    if (useSuppress) {
+      const res = splineGridSuppressTrace(highlightPath, n);
+      statusBar.textContent = `Grid suppress: ${res.locked}/${res.total} points locked to the line, ${res.total - res.locked} left on the smoothed spline`;
+      res.points.forEach(p => {
+        const dc = canvasToDataCoords(p.x, p.y);
+        if (dc) newLine.points.push({ x: p.x, y: p.y, dataX: dc.dataX, dataY: dc.dataY, order: ++newLine.orderCounter });
+      });
+    } else if (useAutoTrace && rawImageData) {
       const { refined, lineColor } = autoTrace(highlightPath, n);
       const colorDesc = lineColor ? `RGB(${lineColor.r},${lineColor.g},${lineColor.b})` : 'unknown';
       statusBar.textContent = `Auto-trace: ${refined.length} pts — detected line color ${colorDesc}`;
@@ -556,6 +825,7 @@ function performFullReset() {
   magnifierZoom    = 2;
   brightnessVal    = 100; contrastVal = 100;
   snapToLine       = false; gridFilterOn = false;
+  gridSuppressOn   = false; try { localStorage.removeItem('gdGridSuppress'); } catch (_) {}
   snapColorMode    = 'dark'; snapColor = '#ff0000'; snapTolerance = 60; pickingSnapColor = false; pickingDetectorColor = false; hideColorTip();
   isPanning        = false; isPanDragging = false;
   zoom = 1; panX = 0; panY = 0;
