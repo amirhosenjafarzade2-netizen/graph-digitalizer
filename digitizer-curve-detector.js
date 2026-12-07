@@ -1,4 +1,5 @@
 /* Graph Digitizer Pro — unified curve / scatter detector.
+ * Two curve engines: "Spline trace" (digitizer-curve-tracer.js, default) and the older connected-component engine.
  * Uses pixel segmentation and connected components. It is intentionally review-first:
  * detected datasets can be named and assigned colors before being added to the project.
  *
@@ -69,10 +70,31 @@
   window.refreshCurveDetectorColorState = syncColorControls;
   syncColorControls();
 
+  const orientChk = $('cd-orient'), orientTol = $('cd-orient-tol'), orientStrict = $('cd-orient-strict');
+  const gapSlider = $('cd-gap'), smoothSlider = $('cd-smooth'), ctolSlider = $('cd-trace-tol');
+  const bindVal = (el, out, fmt) => { if (el && $(out)) el.addEventListener('input', () => { $(out).textContent = fmt(el.value); }); };
+  bindVal(orientTol, 'cd-orient-tol-val', v => `${v}°`);
+  bindVal(gapSlider, 'cd-gap-val', v => `${v}%`);
+  bindVal(smoothSlider, 'cd-smooth-val', v => `${v} px`);
+  bindVal(ctolSlider, 'cd-trace-tol-val', v => v);
+  function syncModeControls() {
+    const m = modeSelect.value;
+    const box = $('cd-spline-options'); if (box) box.style.display = m === 'curves-spline' ? 'block' : 'none';
+    const legacy = $('cd-legacy-options'); if (legacy) legacy.style.display = m === 'curves' ? 'block' : 'none';
+    const o = $('cd-orient-box'); if (o) o.style.display = (m === 'curves-spline' || m === 'scatter') ? 'block' : 'none';
+    if (orientTol) { orientTol.disabled = !(orientChk && orientChk.checked); if (orientStrict) orientStrict.disabled = orientTol.disabled; }
+  }
+  if (orientChk) orientChk.addEventListener('change', syncModeControls);
+  window.refreshCurveDetectorModeState = syncModeControls;
+
   modeSelect.addEventListener('change', () => {
+    syncModeControls();
     $('cd-points-label').textContent = modeSelect.value === 'scatter' ? 'Maximum marker points:' : 'Points per curve / dataset:';
-    setStatus(modeSelect.value === 'scatter' ? 'Scatter mode: each detected marker becomes a point in one dataset.' : 'Curve mode: connected components are proposed as separate datasets.');
+    setStatus(modeSelect.value === 'scatter' ? 'Scatter mode: each detected marker becomes a point in one dataset.'
+      : modeSelect.value === 'curves-spline' ? 'Spline trace: each curve is followed by colour and fitted with a spline; crossing lines and grid lines are ignored.'
+      : 'Curve mode: connected components are proposed as separate datasets.');
   });
+  syncModeControls();
 
   // The eyedropper button toggles: click again to cancel.
   const pickColorBtn = $('cd-pick-color');
@@ -131,7 +153,12 @@
         if (x<bounds.minX || x>bounds.maxX || y<bounds.minY || y>bounds.maxY) mask[y*w+x]=0;
       }
     }
-    if ($('cd-suppress-lines').checked) suppressLongStrokes(mask,w,h,Number(runSlider.value)/100);
+    const mode=modeSelect.value;
+    if (mode==='curves-spline') return mask;                 // the tracer applies its own oriented straight-line filter
+    if (mode==='scatter' && orientChk && orientChk.checked) {
+      const b=bounds||{minX:0,maxX:w-1,minY:0,maxY:h-1};
+      if (window.CurveTracer) window.CurveTracer.suppressAligned(data,mask,w,h,b,{runFrac:Number(runSlider.value)/100,tolDeg:Number(orientTol.value)||5,strict:!!(orientStrict&&orientStrict.checked)});
+    } else if ($('cd-suppress-lines').checked) suppressLongStrokes(mask,w,h,Number(runSlider.value)/100);
     return mask;
   }
 
@@ -320,7 +347,7 @@
 
   window.resetCurveDetector = function() {
     clearDetection();
-    modeSelect.value = 'curves';
+    modeSelect.value = 'curves-spline';
     $('cd-suppress-lines').checked = true;
     if($('cd-limit-bounds'))$('cd-limit-bounds').checked = true;
     $('cd-split-colors').checked = true;
@@ -334,6 +361,9 @@
     toleranceInput.value = '55'; $('cd-tol-val').textContent = '55';
     syncColorControls();
     $('cd-min-size').value = '35'; $('cd-points').value = '100';
+    if(orientChk){orientChk.checked=true;orientStrict.checked=false;orientTol.value='5';$('cd-orient-tol-val').textContent='5°';
+      gapSlider.value='8';$('cd-gap-val').textContent='8%';smoothSlider.value='4';$('cd-smooth-val').textContent='4 px';ctolSlider.value='70';$('cd-trace-tol-val').textContent='70';}
+    syncModeControls();
     previewToggle.checked = true;
     $('cd-points-label').textContent = 'Points per curve / dataset:';
     setStatus('Upload an image and calibrate axes to detect curves.');
@@ -378,6 +408,37 @@
         const pb=plotBounds(w,h);
         const plotW=pb?pb.maxX-pb.minX+1:w;
         const minCurveW=Math.max(8,plotW*Number(minWSlider.value)/100);
+        if(mode==='curves-spline'){
+          if(!window.CurveTracer){setStatus('Spline tracer module (digitizer-curve-tracer.js) is not loaded.');return;}
+          const b=pb||{minX:0,maxX:w-1,minY:0,maxY:h-1};
+          const n0=clamp(Number($('cd-points').value)||100,2,5000);
+          const tr=window.CurveTracer.run(imageData,mask,{
+            bounds:b,
+            orient:{enabled:!!(orientChk&&orientChk.checked),tolDeg:Number(orientTol.value)||5,runFrac:Number(runSlider.value)/100,strict:!!(orientStrict&&orientStrict.checked)},
+            split:!colorFilter.checked&&$('cd-split-colors').checked,
+            singleColor:colorFilter.checked?colorInput.value:null,
+            sepDist:Number(splitDist.value),minSize,ignoreGray:$('cd-ignore-gray').checked,
+            minLen:plotW*Number(minWSlider.value)/100,n:n0,
+            gapTol:Math.max(2,Math.round(plotW*Number(gapSlider.value)/100)),
+            smooth:Number(smoothSlider.value)||4,
+            colorTol:Number(ctolSlider.value)||70
+          });
+          if(!tr.curves.length){
+            clearDetection();
+            setStatus('No curves traced. Try lowering “Minimum curve width”, raising “Color consistency tolerance”, or unticking the straight-line filter.');
+            return;
+          }
+          detectedResults=tr.curves.map((cv,k)=>{
+            const pts=[];
+            cv.points.forEach(p=>{const dc=canvasToDataCoords(p.x,p.y);if(dc)pts.push({x:p.x,y:p.y,dataX:dc.dataX,dataY:dc.dataY,order:pts.length+1});});
+            return {name:`Detected Line ${k+1}`,color:oppositeColor(cv.color),points:pts,meta:`${Math.round(100*cv.locked/Math.max(1,cv.total))}% of the spline locked to pixels`,groups:[cv.pixels]};
+          }).filter(r=>r.points.length>=2);
+          previewDims={w,h};
+          renderResults();renderPreview();
+          if(!detectedResults.length){setStatus('Curves were traced, but no valid calibrated points could be created. Check axis calibration.');return;}
+          setStatus(`Traced ${detectedResults.length} curve(s) with the spline engine`+(tr.removed?` · ${tr.removed} gray straight-line pixels removed, ${tr.soft} coloured ones down-weighted`:'')+`. Rename / recolor, then click “Add Named Datasets”.`);
+          return;
+        }
         let comps;
         if(split){
           // 1) group pixels by colour  2) find connected pieces per colour (bridging small crossing gaps)
