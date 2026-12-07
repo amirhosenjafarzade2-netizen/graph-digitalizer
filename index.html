@@ -467,17 +467,30 @@ body.dark #calib-warn{background:#422006;color:#fcd34d}
         <p class="tool-hint">Detect separate curve components or scatter markers. Results are listed below so you can name and color each dataset before adding it.</p>
         <p><label for="cd-mode">Detection type:</label>
           <select id="cd-mode">
-            <option value="curves">Separate curve components</option>
+            <option value="curves-spline" selected>Curves - spline trace (recommended)</option>
+            <option value="curves">Curves - connected components (legacy)</option>
             <option value="scatter">Scatter markers (one dataset)</option>
           </select>
         </p>
+        <div id="cd-orient-box">
+          <p class="checkbox-container"><input type="checkbox" id="cd-orient" checked title="Pixels on long, almost perfectly horizontal or vertical runs are treated as grid lines or axes. Gray ones are removed; coloured ones are only down-weighted, so flat parts of a real curve survive."><label for="cd-orient">Ignore straight horizontal / vertical lines (within tolerance)</label></p>
+          <p class="slider-row"><label>Angle tolerance: <span id="cd-orient-tol-val">5°</span></label><input type="range" id="cd-orient-tol" min="1" max="15" value="5"></p>
+          <p class="checkbox-container"><input type="checkbox" id="cd-orient-strict" title="Also remove coloured pixels on straight lines. Use only if grid lines are coloured and flat curve parts do not matter."><label for="cd-orient-strict">Strict: remove coloured straight lines too</label></p>
+        </div>
+        <div id="cd-legacy-options" style="display:none;">
         <p class="checkbox-container"><input type="checkbox" id="cd-suppress-lines" checked><label for="cd-suppress-lines">Suppress long horizontal / vertical lines</label></p>
+        </div>
         <p class="slider-row"><label>Line suppression threshold: <span id="cd-run-val">18%</span></label><input type="range" id="cd-run" min="8" max="35" value="18"></p>
         <p class="slider-row"><label>Foreground sensitivity: <span id="cd-sensitivity-val">Medium</span></label><input type="range" id="cd-sensitivity" min="1" max="3" value="2"></p>
         <p class="checkbox-container"><input type="checkbox" id="cd-split-colors" checked title="Curve mode: split lines of different colors even when they cross or touch"><label for="cd-split-colors">Separate curves by color</label></p>
         <p class="slider-row"><label>Color separation distance: <span id="cd-split-val">60</span></label><input type="range" id="cd-split-dist" min="20" max="150" value="60" title="Lower = treats similar colors as different lines. Higher = merges similar colors."></p>
         <p class="checkbox-container"><input type="checkbox" id="cd-ignore-gray" checked title="Curve mode: drop light gray / low-saturation colors (typical grid lines, axes shading). Untick if your curve itself is gray."><label for="cd-ignore-gray">Ignore gray (grid-like) colors</label></p>
         <p class="slider-row"><label>Minimum curve width: <span id="cd-minw-val">15</span>% of plot</label><input type="range" id="cd-minw" min="1" max="80" value="15" title="Drops short fragments such as text, ticks and legend samples"></p>
+        <div id="cd-spline-options">
+          <p class="slider-row"><label>Color consistency tolerance: <span id="cd-trace-tol-val">70</span></label><input type="range" id="cd-trace-tol" min="20" max="200" value="70" title="How far a pixel colour may be from the curve's colour and still count (like the pixel-magnet tolerance)."></p>
+          <p class="slider-row"><label>Gap bridging (crossings): <span id="cd-gap-val">8%</span></label><input type="range" id="cd-gap" min="1" max="25" value="8" title="Longest stretch of the curve that may be hidden by another line."></p>
+          <p class="slider-row"><label>Spline smoothness: <span id="cd-smooth-val">4 px</span></label><input type="range" id="cd-smooth" min="1" max="30" value="4"></p>
+        </div>
         <p class="checkbox-container"><input type="checkbox" id="cd-limit-bounds" checked title="Ignore everything outside the rectangle spanned by your axis points (titles, legends, labels)"><label for="cd-limit-bounds">Only search inside the axis-point area</label></p>
         <p class="checkbox-container"><input type="checkbox" id="cd-filter-color"><label for="cd-filter-color">Detect only a selected color</label></p>
         <p class="inline-row"><label for="cd-color">Target color:</label><input type="color" id="cd-color" value="#ff0000" title="Color to detect"><span id="cd-color-chip" class="swatch" style="background:#ff0000" aria-label="Selected target color"></span></p>
@@ -594,6 +607,8 @@ body.dark #calib-warn{background:#422006;color:#fcd34d}
   <script src="digitizer-polar-ternary.js"></script>
   <!-- Smoother: Auto Smooth panel inside Highlight Line (needs core + tools) -->
   <script src="digitizer-smoother.js"></script>
+  <!-- Spline curve tracer (pure logic; needs the smoother above) -->
+  <script src="digitizer-curve-tracer.js"></script>
   <script src="digitizer-curve-detector.js"></script>
   <script src="digitizer-table-ocr.js"></script>
   <script>(() => {
