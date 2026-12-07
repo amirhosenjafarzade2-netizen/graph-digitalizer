@@ -12,7 +12,6 @@ JS_FILES = [
     "digitizer-tools.js",
     "digitizer-polar-ternary.js",      # ← Polar + Ternary axes (needs core + tools)
     "digitizer-smoother.js",           # ← Auto Smooth (needs core + tools)
-    "digitizer-curve-tracer.js",       # ← Spline curve tracer (needs smoother)
     "digitizer-curve-detector.js",
     "digitizer-table-ocr.js",          # ← new OCR module
 ]
